@@ -1,22 +1,13 @@
 #!/usr/bin/env python3
 """
-Simple Tank Battle Bot - Auto-Registration
+Tank battle bot: route planning, ranked pickups and high-ground camping.
 
-This bot demonstrates how to control a tank via the REST API.
-Features:
-- AUTO-REGISTRATION: No API key needed, bot registers itself!
-- Stuck detection (turns around if not moving)
-- Wall avoidance (stays away from grid edges)
-- Smooth chassis rotation towards targets
+Register with a match key (or the registry lobby), wait for a running round,
+then use terrain for navigation and observed entities for combat decisions.
+Idle tanks seek reachable high ground and sweep the turret from there.
 
 Usage:
-    python simple_bot.py --name "MyBot" --api-key MATCH_KEY [--server http://localhost:3001]
-
-The bot will:
-1. Register itself with the server
-2. Appear in the lobby for slot assignment
-3. Wait for game to start
-4. Fight automatically!
+    python first.py --name "MyBot" --api-key MATCH_KEY [--server http://localhost:3001]
 """
 
 import requests
@@ -29,11 +20,12 @@ import threading
 from typing import Optional, Dict, Any, List
 from collections import deque
 
-GRID_SIZE = 30  # 30x30 grid
+DEFAULT_GRID_SIZE = 30
+FIRE_ALIGNMENT_TOLERANCE = 2.0  # Degrees
 
 
 class TankBot:
-    """Tank bot with auto-registration and stuck detection."""
+    """REST client with registration and tank-control helpers."""
 
     def __init__(self, name: str, server_url: str = "http://localhost:3001", match_key: Optional[str] = None):
         self.name = name
@@ -41,14 +33,9 @@ class TankBot:
         self.match_key = match_key
         self.api_key = match_key
         self.bot_id = None
+        self.grid_width = DEFAULT_GRID_SIZE
+        self.grid_height = DEFAULT_GRID_SIZE
         self.headers = {"X-API-Key": match_key} if match_key else {}
-
-        # Position history for stuck detection
-        self.position_history: deque = deque(maxlen=10)
-        self.stuck_counter = 0
-
-        # Current target for patrol
-        self.patrol_target: Optional[Dict] = None
 
         # Heartbeat thread
         self._heartbeat_running = False
@@ -145,7 +132,9 @@ class TankBot:
             return {"success": False, "error": str(e)}
 
     def game_state(self):
-        return requests.get(f"{self.server_url}/game/state").json()
+        resp = requests.get(f"{self.server_url}/game/state", timeout=2)
+        resp.raise_for_status()
+        return resp.json()
 
     def _get(self, endpoint: str) -> Dict[str, Any]:
         try:
@@ -194,80 +183,6 @@ class TankBot:
         diff = (angle2 - angle1 + 180) % 360 - 180
         return diff
 
-    def is_stuck(self, current_pos: Dict) -> bool:
-        """Check if tank is stuck by looking at position history."""
-        self.position_history.append((current_pos["x"], current_pos["y"]))
-
-        if len(self.position_history) < 5:
-            return False
-
-        # Check if we've moved significantly in last 5 positions
-        positions = list(self.position_history)
-        first = positions[0]
-        last = positions[-1]
-        distance = math.sqrt((last[0] - first[0])**2 + (last[1] - first[1])**2)
-
-        # If moved less than 0.5 cells in 5 ticks, we're stuck
-        return distance < 0.5
-
-    def is_near_wall(self, x: float, y: float, margin: float = 2.0) -> Dict[str, bool]:
-        """Check which walls are near."""
-        return {
-            "north": y < margin,
-            "south": y > GRID_SIZE - margin,
-            "west": x < margin,
-            "east": x > GRID_SIZE - margin,
-        }
-
-    def get_safe_direction(self, x: float, y: float, chassis_angle: float) -> Optional[str]:
-        """Get a safe direction to turn if near walls."""
-        walls = self.is_near_wall(x, y)
-
-        # Calculate which direction we're facing
-        # 0 = North, 90 = East, 180 = South, 270 = West
-        facing_north = 315 <= chassis_angle or chassis_angle < 45
-        facing_east = 45 <= chassis_angle < 135
-        facing_south = 135 <= chassis_angle < 225
-        facing_west = 225 <= chassis_angle < 315
-
-        # If facing a wall, turn away
-        if facing_north and walls["north"]:
-            return "right" if x < GRID_SIZE / 2 else "left"
-        if facing_south and walls["south"]:
-            return "right" if x > GRID_SIZE / 2 else "left"
-        if facing_east and walls["east"]:
-            return "right" if y > GRID_SIZE / 2 else "left"
-        if facing_west and walls["west"]:
-            return "right" if y < GRID_SIZE / 2 else "left"
-
-        return None
-
-    def pick_patrol_target(self, my_x: float, my_y: float) -> Dict[str, float]:
-        """Pick a random target point away from current position and walls."""
-        margin = 5
-        for _ in range(10):
-            tx = random.uniform(margin, GRID_SIZE - margin)
-            ty = random.uniform(margin, GRID_SIZE - margin)
-            dist = math.sqrt((tx - my_x)**2 + (ty - my_y)**2)
-            if dist > 8:  # At least 8 cells away
-                return {"x": tx, "y": ty}
-
-        # Fallback: center area
-        return {"x": GRID_SIZE / 2, "y": GRID_SIZE / 2}
-
-    def rotate_towards(self, chassis_angle: float, target_angle: float) -> bool:
-        """Rotate chassis towards target angle. Returns True if roughly aligned."""
-        diff = self.angle_difference(chassis_angle, target_angle)
-
-        if abs(diff) < 15:  # Close enough
-            return True
-
-        if diff > 0:
-            self.rotate_chassis("right")
-        else:
-            self.rotate_chassis("left")
-        return False
-
 
 def find_closest_entity(position: Dict, entities: List[Dict], entity_type: str) -> Optional[Dict]:
     my_x, my_y = position["x"], position["y"]
@@ -287,164 +202,338 @@ def find_closest_entity(position: Dict, entities: List[Dict], entity_type: str) 
 
     return closest
 
-def pick_high_ground(position: Dict, elevation: list) -> tuple[int, int]:
-    my_x, my_y = position["x"], position["y"]
-    # closest = None
-    # min_dist = float("inf")
-    high = 2
-    for xi, x in enumerate(elevation):
-        for yi, y in enumerate(elevation[xi]):
-            if y == 2:
-                return (xi, yi)
+# Strategy distances are in grid units; terrain arrays are indexed [y][x].
+SHOT_RANGE = 15.0
+POWERUP_ROUTE_LIMIT = 10.0
+COMBAT_DISTANCE = 8.0
+ENEMY_MEMORY_SECONDS = 1.5
+
+
+def distance(a, b):
+    return math.hypot(a['x'] - b['x'], a['y'] - b['y'])
+
+
+class RouteMap:
+    """Shortest cardinal routes through cell centres, with tank clearance.
+
+    A breadth-first search supplies routes to every reachable destination in one
+    pass, so ranking pickups and hills uses route length rather than air distance.
+    """
+    def __init__(self, grid, position):
+        self.grid = grid
+        self.position = position
+        self.parents = {}
+        self.costs = {}
+        start = (math.floor(position['x']), math.floor(position['y']))
+        queue = deque()
+        if self.clear_segment(position, self.point(start)):
+            self.parents[start] = None
+            self.costs[start] = distance(position, self.point(start))
+            queue.append(start)
+        while queue:
+            x, y = queue.popleft()
+            for cell in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if cell in self.parents or not self.walkable(self.point(cell)):
+                    continue
+                self.parents[cell] = (x, y)
+                self.costs[cell] = self.costs[(x, y)] + 1
+                queue.append(cell)
+
+    @staticmethod
+    def point(cell):
+        return {'x': cell[0] + 0.5, 'y': cell[1] + 0.5}
+
+    def walkable(self, point):
+        x, y = point['x'], point['y']
+        if x - 0.4 < 0 or y - 0.4 < 0 or x + 0.4 >= self.grid['width'] or y + 0.4 >= self.grid['height']:
+            return False
+        return all(self.grid['cells'][cy][cx] == 0
+                   for cy in range(math.floor(y - 0.4), math.floor(y + 0.4) + 1)
+                   for cx in range(math.floor(x - 0.4), math.floor(x + 0.4) + 1))
+
+    def clear_segment(self, a, b):
+        steps = max(1, math.ceil(distance(a, b) / 0.1))
+        return all(self.walkable({'x': a['x'] + (b['x'] - a['x']) * i / steps,
+                                  'y': a['y'] + (b['y'] - a['y']) * i / steps})
+                   for i in range(steps + 1))
+
+    def route(self, cell):
+        if cell not in self.parents:
+            return []
+        result = []
+        while cell is not None:
+            result.append(self.point(cell))
+            cell = self.parents[cell]
+        result.reverse()
+        # Skip centres only when the whole shortcut has sufficient clearance.
+        while len(result) > 1 and self.clear_segment(self.position, result[1]):
+            result.pop(0)
+        return result
+
+    def clear_shot(self, target, origin=None):
+        # Match traceProjectile: hills above the shooter's elevation block shots.
+        a = self.position if origin is None else origin
+        elevation = self.grid['elevation']
+        height = elevation[math.floor(a['y'])][math.floor(a['x'])]
+        steps = max(1, math.ceil(distance(a, target) / 0.1))
+        for i in range(steps + 1):
+            x = math.floor(a['x'] + (target['x'] - a['x']) * i / steps)
+            y = math.floor(a['y'] + (target['y'] - a['y']) * i / steps)
+            if not (0 <= x < self.grid['width'] and 0 <= y < self.grid['height']):
+                return False
+            if self.grid['cells'][y][x] or elevation[y][x] > height:
+                return False
+        return True
+
+
+def rank_powerup(item, status, enemy, route_length):
+    """Utility per travel cost; skip wasted healing and existing timed buffs."""
+    kind = item.get('data', {}).get('type')
+    effects = status.get('effects', {})
+    if kind == 'health':
+        missing = 100 - status['hp']
+        if missing <= 0:
+            return 0
+        value = min(30, missing) * (5 if status['hp'] <= 40 else 2)
+    else:
+        effect = {'shield': 'shield', 'speed': 'speedBoost', 'rapidfire': 'rapidFire'}.get(kind)
+        if effect and effects.get(effect, 0) > 2:
+            return 0
+        value = {'shield': 55, 'speed': 30, 'rapidfire': 65 if enemy else 35,
+                 'emp': 60 if enemy and enemy['distance'] <= SHOT_RANGE else 5}.get(kind, 0)
+    if enemy and enemy['distance'] < 5 and kind != 'health':
+        value *= 0.5
+    return value / (2 + route_length)
+
+
+class BattleStrategy:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.camp_cell = None
+        self.patrol_cell = None
+        self.pickups = {}
+        self.last_enemy = None
+        self.enemy_seen_at = 0
+        self.sweep_angle = None
+        self.route = []
+        self.mode = 'waiting'
+        self.retreat_cell = None
+        self.retreat_until = 0
+
+    def sweep(self, bot, status):
+        absolute = (status['chassisRotation'] + status['turretRotation']) % 360
+        if self.sweep_angle is None:
+            self.sweep_angle = absolute
+        if abs(bot.angle_difference(absolute, self.sweep_angle)) <= 3:
+            self.sweep_angle = (self.sweep_angle + 30) % 360
+        bot.aim_turret(self.sweep_angle)
+
+    def choose_pickup(self, routes, status, enemy, now):
+        best, best_score = None, 0
+        for key, (item, seen_at) in list(self.pickups.items()):
+            if now - seen_at > 15:
+                del self.pickups[key]
+                continue
+            cell = (math.floor(item['x']), math.floor(item['y']))
+            cost = routes.costs.get(cell, float('inf'))
+            if cost > POWERUP_ROUTE_LIMIT:
+                continue
+            score = rank_powerup(item, status, enemy, cost)
+            if score > best_score:
+                best, best_score = cell, score
+        return best
+
+    def idle_destination(self, routes):
+        # Keep the chosen hill until unreachable; don't oscillate between hills.
+        if self.camp_cell not in routes.costs:
+            hills = [cell for cell in routes.costs
+                     if routes.grid['elevation'][cell[1]][cell[0]] == 2]
+            self.camp_cell = min(hills, key=routes.costs.get) if hills else None
+        if self.camp_cell is not None:
+            self.mode = 'high ground'
+            return self.camp_cell
+        # Maps without reachable hills retain a reachable exploration route.
+        if self.patrol_cell not in routes.costs or distance(routes.position, routes.point(self.patrol_cell)) < 0.3:
+            candidates = [cell for cell, cost in routes.costs.items() if cost >= 5]
+            self.patrol_cell = random.choice(candidates) if candidates else None
+        self.mode = 'patrol'
+        return self.patrol_cell
+
+    def retreat_destination(self, routes, enemy, now):
+        pos = routes.position
+        elevation = routes.grid['elevation']
+        enemy_height = elevation[math.floor(enemy['y'])][math.floor(enemy['x'])]
+        scores = {}
+        for cell, cost in routes.costs.items():
+            if cost > 6:
+                continue
+            point = routes.point(cell)
+            separation = distance(point, enemy)
+            protected = separation > SHOT_RANGE or not routes.clear_shot(point, origin=enemy)
+            height_advantage = max(0, elevation[cell[1]][cell[0]] - enemy_height)
+            can_return_fire = separation <= SHOT_RANGE and routes.clear_shot(enemy, origin=point)
+
+            # Measure the closest approach along the route, not just at its end.
+            path = [pos] + routes.route(cell)
+            closest = enemy['distance']
+            for a, b in zip(path, path[1:]):
+                dx, dy = b['x'] - a['x'], b['y'] - a['y']
+                length_squared = dx * dx + dy * dy
+                t = max(0, min(1, ((enemy['x'] - a['x']) * dx +
+                                   (enemy['y'] - a['y']) * dy) / length_squared)) if length_squared else 0
+                closest = min(closest, distance(enemy, {'x': a['x'] + t * dx, 'y': a['y'] + t * dy}))
+            approach = max(0, enemy['distance'] - closest - 0.25)
+            scores[cell] = (12 * protected + 4 * height_advantage + 1.5 * can_return_fire
+                            + 0.6 * min(separation, 12) - 0.7 * cost
+                            - 8 * approach - 3 * max(0, 4 - separation))
+        if not scores:
+            return None
+        best = max(scores, key=scores.get)
+        # Briefly retain a nearly-as-good destination to avoid indecisive turns.
+        if (now < self.retreat_until and self.retreat_cell in scores
+                and scores[self.retreat_cell] >= scores[best] - 2):
+            return self.retreat_cell
+        self.retreat_cell = best
+        self.retreat_until = now + 1.2
+        return best
+
+    def combat_destination(self, routes, enemy, status, now=0):
+        # Retreat away from the enemy at low HP/close range; otherwise circle
+        # at useful firing distance. Search reachable endpoints, including walls.
+        pos = routes.position
+        dx, dy = pos['x'] - enemy['x'], pos['y'] - enemy['y']
+        length = max(math.hypot(dx, dy), 0.01)
+        ux, uy = dx / length, dy / length
+        retreat = enemy['distance'] < 4 or status['hp'] <= 30
+        if retreat:
+            return self.retreat_destination(routes, enemy, now)
+        self.retreat_cell = None
+        if enemy['distance'] > 12 or not routes.clear_shot(enemy):
+            desired = {'x': enemy['x'] + ux * COMBAT_DISTANCE,
+                       'y': enemy['y'] + uy * COMBAT_DISTANCE}
+        else:
+            desired = {'x': enemy['x'] + ux * COMBAT_DISTANCE - uy * 3,
+                       'y': enemy['y'] + uy * COMBAT_DISTANCE + ux * 3}
+        candidates = [cell for cell, cost in routes.costs.items() if cost <= 8]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda cell: distance(routes.point(cell), desired)
+                   + routes.costs[cell] * 0.15)
+
+    def navigate(self, bot, routes, destination, status, fired):
+        self.route = routes.route(destination) if destination is not None else []
+        if not self.route:
+            return
+        waypoint = self.route[0]
+        step = 0.45 if status.get('effects', {}).get('speedBoost', 0) > 0 else 0.3
+        if distance(routes.position, waypoint) < step / 2 + 0.03:
+            if len(self.route) == 1:
+                if self.mode == 'high ground':
+                    self.mode = 'camping'
+                return
+            if routes.clear_segment(routes.position, self.route[1]):
+                waypoint = self.route[1]
+        angle = bot.calculate_angle(routes.position['x'], routes.position['y'], waypoint['x'], waypoint['y'])
+        chassis = status['chassisRotation']
+        diff = bot.angle_difference(chassis, angle)
+        direction = 'forward'
+        if abs(diff) > 90:
+            direction = 'backward'
+            angle = (angle + 180) % 360
+            diff = bot.angle_difference(chassis, angle)
+        if abs(diff) > 6:
+            if not fired:
+                bot.rotate_chassis('right' if diff > 0 else 'left')
+            return
+        radians = math.radians(chassis - 90)
+        sign = 1 if direction == 'forward' else -1
+        end = {'x': routes.position['x'] + math.cos(radians) * step * sign,
+               'y': routes.position['y'] + math.sin(radians) * step * sign}
+        if routes.clear_segment(routes.position, end):
+            bot.move(direction)
+
+    def step(self, bot, grid, scan, status, now):
+        pos = scan['position']
+        routes = RouteMap(grid, pos)
+        visible = scan.get('visible', [])
+        enemy = find_closest_entity(pos, visible, 'tank')
+        for item in visible:
+            if item['type'] == 'powerup':
+                data = item.get('data', {})
+                key = data.get('id', (item['x'], item['y'], data.get('type')))
+                self.pickups[key] = (item, now)
+        # Only remember observed pickups, and remove ones collected since then.
+        if 'powerUps' in grid:
+            remaining = {(math.floor(p['x']), math.floor(p['y'])) for p in grid['powerUps']}
+            self.pickups = {key: value for key, value in self.pickups.items()
+                            if (math.floor(value[0]['x']), math.floor(value[0]['y'])) in remaining}
+        if enemy:
+            self.last_enemy, self.enemy_seen_at = enemy.copy(), now
+        remembered = None
+        if not enemy and self.last_enemy and now - self.enemy_seen_at < ENEMY_MEMORY_SECONDS:
+            remembered = {**self.last_enemy, 'distance': distance(pos, self.last_enemy)}
+        target = enemy or remembered
+        fired = False
+        if target:
+            self.sweep_angle = None
+            angle = bot.calculate_angle(pos['x'], pos['y'], target['x'], target['y'])
+            bot.aim_turret(angle)
+            absolute = (status['chassisRotation'] + status['turretRotation']) % 360
+            if (enemy and enemy['distance'] <= SHOT_RANGE and routes.clear_shot(enemy)
+                    and abs(bot.angle_difference(absolute, angle)) <= FIRE_ALIGNMENT_TOLERANCE
+                    and status['fireCooldownRemaining'] <= 0):
+                fired = bot.fire()
+        else:
+            self.sweep(bot, status)
+        pickup = self.choose_pickup(routes, status, target, now)
+        # Don't detour for buffs while critically wounded or at point-blank range.
+        urgent_combat = target and (target['distance'] < 4 or status['hp'] <= 30)
+        healing = pickup is not None and any(
+            (math.floor(item['x']), math.floor(item['y'])) == pickup
+            and item.get('data', {}).get('type') == 'health'
+            for item, _ in self.pickups.values())
+        if pickup is not None and (not urgent_combat or healing):
+            self.mode, destination = 'collecting', pickup
+        elif target:
+            self.mode = 'combat'
+            destination = self.combat_destination(routes, target, status, now)
+        else:
+            destination = self.idle_destination(routes)
+        self.navigate(bot, routes, destination, status, fired)
 
 
 def run_battle_loop(bot):
-    """Main battle loop - runs when game is active."""
-    last_fire_time = 0
-    fire_cooldown = 0.4
-
-
+    """Use map terrain for navigation, and tank scans for enemy information."""
+    strategy = BattleStrategy()
+    last_round = None
     while True:
         try:
-            # 1. SCAN
-            scan_result = bot.scan()
-            if not scan_result:
-                print("Tank dead - waiting for respawn...")
-                time.sleep(1)
-                continue
-
-            my_pos = scan_result["position"]
-            visible = scan_result.get("visible", [])
-
-            # Get chassis angle from status
-            status = bot.get_status()
-            if not status:
+            state = bot.game_state()
+            grid = state['grid']
+            round_id = (state.get('gameId'), state.get('round'), grid['width'], grid['height'])
+            if round_id != last_round:
+                strategy.reset()
+                last_round = round_id
+            bot.grid_width, bot.grid_height = grid['width'], grid['height']
+            if state.get('status') != 'running':
+                strategy.reset()
                 time.sleep(0.5)
                 continue
-
-            chassis_angle = status.get("chassisRotation", 0)
-
-            # Check if game ended
-            # (heartbeat will show gameStatus != "running")
-            state = bot.game_state()
-
-            # 2. CHECK IF STUCK
-            if bot.is_stuck(my_pos):
-                bot.stuck_counter += 1
-                if bot.stuck_counter > 3:
-                    print("STUCK! Reversing and turning...")
-                    bot.move("backward")
-                    time.sleep(0.1)
-                    bot.rotate_chassis(random.choice(["left", "right"]))
-                    time.sleep(0.1)
-                    bot.patrol_target = None
-                    bot.stuck_counter = 0
-                    continue
-            else:
-                bot.stuck_counter = 0
-
-            # 3. FIND TARGETS
-            enemy = find_closest_entity(my_pos, visible, "tank")
-            powerup = find_closest_entity(my_pos, visible, "powerup")
-
-            current_time = time.time()
-
-            if enemy:
-                # COMBAT MODE
-                target_angle = bot.calculate_angle(my_pos["x"], my_pos["y"], enemy["x"], enemy["y"])
-                bot.aim_turret(target_angle)
-
-                if current_time - last_fire_time > fire_cooldown:
-                    if bot.fire():
-                        print(f"FIRE! Enemy at ({enemy['x']:.0f}, {enemy['y']:.0f}) dist={enemy['distance']:.1f}")
-                        last_fire_time = current_time
-
-                # Move towards/away based on distance
-                # UNLESS there is a powerup
-                if not powerup:
-                    # Move toward distant enemy
-                    if enemy["distance"] > 6:
-                        if bot.rotate_towards(chassis_angle, target_angle):
-                            bot.move("forward")
-                    elif enemy["distance"] < 3:
-                        bot.move("backward")
-                    else:
-                        bot.rotate_chassis(random.choice(["left", "right"]))
-                        # bot.rotate_chassis("left")
-                        bot.move("forward")
-
-            if powerup:
-                target_angle = bot.calculate_angle(my_pos["x"], my_pos["y"], powerup["x"], powerup["y"])
-                if enemy:
-                    target_angle = bot.calculate_angle(my_pos["x"], my_pos["y"], enemy["x"], enemy["y"])
-                    bot.aim_turret(target_angle)
-                    if current_time - last_fire_time > fire_cooldown:
-                        if bot.fire():
-                            print(f"FIRE! Enemy at ({enemy['x']:.0f}, {enemy['y']:.0f}) dist={enemy['distance']:.1f}")
-                            last_fire_time = current_time
-
-                if bot.rotate_towards(chassis_angle, target_angle):
-                    bot.move("forward")
-                    ptype = powerup.get("data", {}).get("type", "?")
-                    print(f"Collecting {ptype}...")
-            if powerup:
-                target_angle = bot.calculate_angle(my_pos["x"], my_pos["y"], powerup["x"], powerup["y"])
-                if enemy:
-                    target_angle = bot.calculate_angle(my_pos["x"], my_pos["y"], enemy["x"], enemy["y"])
-                    bot.aim_turret(target_angle)
-                    if current_time - last_fire_time > fire_cooldown:
-                        if bot.fire():
-                            print(f"FIRE! Enemy at ({enemy['x']:.0f}, {enemy['y']:.0f}) dist={enemy['distance']:.1f}")
-                            last_fire_time = current_time
-
-                if bot.rotate_towards(chassis_angle, target_angle):
-                    bot.move("forward")
-                    ptype = powerup.get("data", {}).get("type", "?")
-                    print(f"Collecting {ptype}...")
-
-
-            else:
-                # PATROL MODE
-                safe_turn = bot.get_safe_direction(my_pos["x"], my_pos["y"], chassis_angle)
-                if safe_turn:
-                    print(f"Wall ahead! Turning {safe_turn}")
-                    bot.rotate_chassis(safe_turn)
-                    bot.move("forward")
-                else:
-                    if not bot.patrol_target:
-                        # ele = state['grid']['elevation']
-                        # print(ele)
-                        # x, y = pick_high_ground(my_pos, ele)
-                        # bot.patrol_target = {'x': x, 'y': y} 
-                        bot.patrol_target = bot.pick_patrol_target(my_pos["x"], my_pos["y"])
-                        print(f"New patrol target: ({bot.patrol_target['x']:.0f}, {bot.patrol_target['y']:.0f})")
-
-                    dist_to_target = math.sqrt(
-                        (bot.patrol_target["x"] - my_pos["x"])**2 +
-                        (bot.patrol_target["y"] - my_pos["y"])**2
-                    )
-
-                    if dist_to_target < 3:
-                        bot.patrol_target = None
-                    else:
-                        target_angle = bot.calculate_angle(
-                            my_pos["x"], my_pos["y"],
-                            bot.patrol_target["x"], bot.patrol_target["y"]
-                        )
-                        bot.aim_turret(target_angle)
-
-                        if bot.rotate_towards(chassis_angle, target_angle):
-                            bot.move("forward")
-
+            scan, status = bot.scan(), bot.get_status()
+            if not scan or not status or not status.get('alive', False):
+                strategy.reset()
+                time.sleep(0.5)
+                continue
+            strategy.step(bot, grid, scan, status, time.monotonic())
             time.sleep(0.1)
-
         except KeyboardInterrupt:
-            print("\n\nBot shutting down. GG!")
+            print('\nBot shutting down. GG!')
             break
-        except Exception as e:
-            print(f"Error: {e}")
+        except Exception as exc:
+            print(f'Error: {exc}')
             time.sleep(1)
-            raise
 
 
 def main():
