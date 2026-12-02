@@ -29,6 +29,7 @@ class TankBot:
 
     def __init__(self, name: str, server_url: str = "http://localhost:3001", match_key: Optional[str] = None):
         self.name = name
+        self.http = requests.Session()
         self.server_url = server_url.rstrip('/')
         self.match_key = match_key
         self.api_key = match_key
@@ -44,7 +45,7 @@ class TankBot:
     def register(self) -> bool:
         """Register bot with server and get API key."""
         try:
-            resp = requests.post(
+            resp = self.http.post(
                 f"{self.server_url}/game/register" if self.match_key else f"{self.server_url}/bot/register",
                 json={"name": self.name},
                 headers=self.headers,
@@ -101,10 +102,10 @@ class TankBot:
         while True:
             try:
                 if self.match_key:
-                    resp = requests.get(f"{self.server_url}/status", timeout=2)
+                    resp = self.http.get(f"{self.server_url}/status", timeout=2)
                     data = {"gameStatus": resp.json()["game"]["status"]}
                 else:
-                    resp = requests.post(f"{self.server_url}/bot/heartbeat", headers=self.headers, timeout=2)
+                    resp = self.http.post(f"{self.server_url}/bot/heartbeat", headers=self.headers, timeout=2)
                     data = resp.json()
 
                 if data.get("assignedSlot") is not None:
@@ -121,27 +122,27 @@ class TankBot:
 
     def _post(self, endpoint: str, data: Dict = None) -> Dict[str, Any]:
         try:
-            resp = requests.post(
+            resp = self.http.post(
                 f"{self.server_url}/tank/{endpoint}",
                 json=data or {},
                 headers=self.headers,
-                timeout=2
+                timeout=0.5
             )
             return resp.json()
         except Exception as e:
             return {"success": False, "error": str(e)}
 
     def game_state(self):
-        resp = requests.get(f"{self.server_url}/game/state", timeout=2)
+        resp = self.http.get(f"{self.server_url}/game/state", timeout=0.5)
         resp.raise_for_status()
         return resp.json()
 
     def _get(self, endpoint: str) -> Dict[str, Any]:
         try:
-            resp = requests.get(
+            resp = self.http.get(
                 f"{self.server_url}/tank/{endpoint}",
                 headers=self.headers,
-                timeout=2
+                timeout=0.5
             )
             return resp.json()
         except Exception as e:
@@ -222,21 +223,41 @@ class RouteMap:
     def __init__(self, grid, position):
         self.grid = grid
         self.position = position
-        self.parents = {}
-        self.costs = {}
+        self._parents = None
+        self._costs = None
+
+    @property
+    def parents(self):
+        self._build()
+        return self._parents
+
+    @property
+    def costs(self):
+        self._build()
+        return self._costs
+
+    def _build(self):
+        if self._parents is not None:
+            return
+        self._parents, self._costs = {}, {}
+        position = self.position
         start = (math.floor(position['x']), math.floor(position['y']))
         queue = deque()
         if self.clear_segment(position, self.point(start)):
-            self.parents[start] = None
-            self.costs[start] = distance(position, self.point(start))
+            self._parents[start] = None
+            self._costs[start] = distance(position, self.point(start))
             queue.append(start)
+        cells = self.grid['cells']
+        width, height = self.grid['width'], self.grid['height']
         while queue:
             x, y = queue.popleft()
             for cell in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
-                if cell in self.parents or not self.walkable(self.point(cell)):
+                cx, cy = cell
+                # A .4-radius tank fits completely inside a free cell at its centre.
+                if cell in self._parents or not (0 <= cx < width and 0 <= cy < height) or cells[cy][cx]:
                     continue
-                self.parents[cell] = (x, y)
-                self.costs[cell] = self.costs[(x, y)] + 1
+                self._parents[cell] = (x, y)
+                self._costs[cell] = self._costs[(x, y)] + 1
                 queue.append(cell)
 
     @staticmethod
@@ -321,6 +342,11 @@ class BattleStrategy:
         self.mode = 'waiting'
         self.retreat_cell = None
         self.retreat_until = 0
+        self.last_hp = 100
+        self.incoming_threat = None
+        self.incoming_until = 0
+        self.move_recovery = None
+        self.known_threats = {}
 
     def sweep(self, bot, status):
         absolute = (status['chassisRotation'] + status['turretRotation']) % 360
@@ -363,40 +389,43 @@ class BattleStrategy:
 
     def retreat_destination(self, routes, enemy, now):
         pos = routes.position
+        threats = [enemy]
+        for threat, seen in self.known_threats.values():
+            if now - seen <= 2 and distance(pos, threat) <= 20 and all(distance(threat, old) > 0.5 for old in threats):
+                threats.append(threat)
         elevation = routes.grid['elevation']
-        enemy_height = elevation[math.floor(enemy['y'])][math.floor(enemy['x'])]
+        highest_enemy = max(elevation[math.floor(t['y'])][math.floor(t['x'])] for t in threats)
         scores = {}
         for cell, cost in routes.costs.items():
             if cost > 6:
                 continue
             point = routes.point(cell)
-            separation = distance(point, enemy)
-            protected = separation > SHOT_RANGE or not routes.clear_shot(point, origin=enemy)
-            height_advantage = max(0, elevation[cell[1]][cell[0]] - enemy_height)
-            can_return_fire = separation <= SHOT_RANGE and routes.clear_shot(enemy, origin=point)
-
-            # Measure the closest approach along the route, not just at its end.
+            separations = [distance(point, threat) for threat in threats]
+            protected = sum(separation > SHOT_RANGE or not routes.clear_shot(point, origin=threat)
+                            for threat, separation in zip(threats, separations))
+            height_advantage = max(0, elevation[cell[1]][cell[0]] - highest_enemy)
+            counterfire = distance(point, enemy) <= SHOT_RANGE and routes.clear_shot(enemy, origin=point)
             path = [pos] + routes.route(cell)
-            closest = enemy['distance']
-            for a, b in zip(path, path[1:]):
-                dx, dy = b['x'] - a['x'], b['y'] - a['y']
-                length_squared = dx * dx + dy * dy
-                t = max(0, min(1, ((enemy['x'] - a['x']) * dx +
-                                   (enemy['y'] - a['y']) * dy) / length_squared)) if length_squared else 0
-                closest = min(closest, distance(enemy, {'x': a['x'] + t * dx, 'y': a['y'] + t * dy}))
-            approach = max(0, enemy['distance'] - closest - 0.25)
-            scores[cell] = (12 * protected + 4 * height_advantage + 1.5 * can_return_fire
-                            + 0.6 * min(separation, 12) - 0.7 * cost
-                            - 8 * approach - 3 * max(0, 4 - separation))
+            approach = 0
+            for threat in threats:
+                closest = distance(pos, threat)
+                for a, b in zip(path, path[1:]):
+                    dx, dy = b['x'] - a['x'], b['y'] - a['y']
+                    length_squared = dx * dx + dy * dy
+                    t = max(0, min(1, ((threat['x'] - a['x']) * dx +
+                                      (threat['y'] - a['y']) * dy) / length_squared)) if length_squared else 0
+                    closest = min(closest, distance(threat, {'x': a['x'] + t * dx, 'y': a['y'] + t * dy}))
+                approach = max(approach, max(0, distance(pos, threat) - closest - 0.25))
+            scores[cell] = (12 * protected + 4 * height_advantage + 1.5 * counterfire
+                            + 0.6 * min(min(separations), 12) - 0.7 * cost - 8 * approach
+                            - 3 * sum(max(0, 4 - separation) for separation in separations))
         if not scores:
             return None
         best = max(scores, key=scores.get)
-        # Briefly retain a nearly-as-good destination to avoid indecisive turns.
         if (now < self.retreat_until and self.retreat_cell in scores
                 and scores[self.retreat_cell] >= scores[best] - 2):
             return self.retreat_cell
-        self.retreat_cell = best
-        self.retreat_until = now + 1.2
+        self.retreat_cell, self.retreat_until = best, now + 1.2
         return best
 
     def combat_destination(self, routes, enemy, status, now=0):
@@ -410,7 +439,9 @@ class BattleStrategy:
         if retreat:
             return self.retreat_destination(routes, enemy, now)
         self.retreat_cell = None
-        if enemy['distance'] > 12 or not routes.clear_shot(enemy):
+        if enemy.get('hp', 100) <= 25 and enemy.get('shield', 0) <= 0 and enemy['distance'] > 6:
+            desired = {'x': enemy['x'] + ux * 5.5, 'y': enemy['y'] + uy * 5.5}
+        elif enemy['distance'] > 12 or not routes.clear_shot(enemy):
             desired = {'x': enemy['x'] + ux * COMBAT_DISTANCE,
                        'y': enemy['y'] + uy * COMBAT_DISTANCE}
         else:
@@ -419,17 +450,22 @@ class BattleStrategy:
         candidates = [cell for cell, cost in routes.costs.items() if cost <= 8]
         if not candidates:
             return None
+        blocked = not routes.clear_shot(enemy)
         return min(candidates, key=lambda cell: distance(routes.point(cell), desired)
-                   + routes.costs[cell] * 0.15)
+                   + routes.costs[cell] * 0.15
+                   - (8 if blocked and distance(routes.point(cell), enemy) <= SHOT_RANGE
+                      and routes.clear_shot(enemy, origin=routes.point(cell)) else 0))
 
     def navigate(self, bot, routes, destination, status, fired):
         self.route = routes.route(destination) if destination is not None else []
         if not self.route:
+            self.move_recovery = None
             return
         waypoint = self.route[0]
         step = 0.45 if status.get('effects', {}).get('speedBoost', 0) > 0 else 0.3
         if distance(routes.position, waypoint) < step / 2 + 0.03:
             if len(self.route) == 1:
+                self.move_recovery = None
                 if self.mode == 'high ground':
                     self.mode = 'camping'
                 return
@@ -437,6 +473,21 @@ class BattleStrategy:
                 waypoint = self.route[1]
         angle = bot.calculate_angle(routes.position['x'], routes.position['y'], waypoint['x'], waypoint['y'])
         chassis = status['chassisRotation']
+        if self.move_recovery is not None:
+            heading, recovery_direction = self.move_recovery
+            recovery_diff = bot.angle_difference(chassis, heading)
+            if abs(recovery_diff) > 1:
+                if not fired:
+                    bot.rotate_chassis('right' if recovery_diff > 0 else 'left')
+                return
+            radians = math.radians(chassis - 90)
+            sign = 1 if recovery_direction == 'forward' else -1
+            end = {'x': routes.position['x'] + math.cos(radians) * step * sign,
+                   'y': routes.position['y'] + math.sin(radians) * step * sign}
+            self.move_recovery = None
+            if routes.clear_segment(routes.position, end):
+                bot.move(recovery_direction)
+                return
         diff = bot.angle_difference(chassis, angle)
         direction = 'forward'
         if abs(diff) > 90:
@@ -453,12 +504,50 @@ class BattleStrategy:
                'y': routes.position['y'] + math.sin(radians) * step * sign}
         if routes.clear_segment(routes.position, end):
             bot.move(direction)
+        elif not fired:
+            # A heading inside the usual 6-degree tolerance can still clip a
+            # corner. Commit to one safe turn+move instead of turning back.
+            choices = []
+            for turn in (-12, 12):
+                heading = (chassis + turn) % 360
+                radians = math.radians(heading - 90)
+                candidate = {'x': routes.position['x'] + math.cos(radians) * step * sign,
+                             'y': routes.position['y'] + math.sin(radians) * step * sign}
+                if (routes.clear_segment(routes.position, candidate)
+                        and distance(candidate, waypoint) < distance(routes.position, waypoint) - 0.01):
+                    choices.append((distance(candidate, waypoint), turn, heading))
+            if choices:
+                _, turn, heading = min(choices)
+                self.move_recovery = (heading, direction)
+                bot.rotate_chassis('right' if turn > 0 else 'left')
 
-    def step(self, bot, grid, scan, status, now):
-        pos = scan['position']
+    def step(self, bot, grid, scan, status, now, game_state=None):
+        pos = {'x': status.get('x', scan['position']['x']),
+               'y': status.get('y', scan['position']['y'])}
         routes = RouteMap(grid, pos)
         visible = scan.get('visible', [])
-        enemy = find_closest_entity(pos, visible, 'tank')
+        visible_enemies = [dict(item, distance=distance(pos, item))
+                           for item in visible if item['type'] == 'tank']
+        shootable = [item for item in visible_enemies
+                     if item['distance'] <= SHOT_RANGE and routes.clear_shot(item)]
+        health = {tank['id']: tank for tank in (game_state or {}).get('tanks', [])}
+        for item in visible_enemies:
+            observed = health.get(item.get('data', {}).get('id'), {})
+            item['hp'] = observed.get('hp', 100)
+            item['shield'] = observed.get('effects', {}).get('shield', 0)
+        absolute = (status['chassisRotation'] + status['turretRotation']) % 360
+        finishers = [item for item in shootable if item['hp'] <= 25 and item['shield'] <= 0]
+        aligned = [item for item in shootable if abs(bot.angle_difference(absolute,
+                   bot.calculate_angle(pos['x'], pos['y'], item['x'], item['y']))) <=
+                   max(FIRE_ALIGNMENT_TOLERANCE, min(6.0, math.degrees(math.atan2(0.4, item['distance']))))]
+        # Finish a vulnerable target first; otherwise take an available aligned shot.
+        pool = finishers or (aligned if status['fireCooldownRemaining'] <= 0 else []) or shootable or visible_enemies
+        enemy = min(pool, key=lambda item: item['distance'], default=None)
+        for item in visible_enemies:
+            key = item.get('data', {}).get('id', (item['x'], item['y']))
+            self.known_threats[key] = (item.copy(), now)
+        self.known_threats = {key: value for key, value in self.known_threats.items()
+                              if now - value[1] <= 2.0 and health.get(key, {}).get('alive', True)}
         for item in visible:
             if item['type'] == 'powerup':
                 data = item.get('data', {})
@@ -469,32 +558,53 @@ class BattleStrategy:
             remaining = {(math.floor(p['x']), math.floor(p['y'])) for p in grid['powerUps']}
             self.pickups = {key: value for key, value in self.pickups.items()
                             if (math.floor(value[0]['x']), math.floor(value[0]['y'])) in remaining}
+        if status['hp'] < self.last_hp and game_state:
+            # Use the observable shot trail that hit us, not hidden tank locations.
+            shooters = {event['data'].get('shooter') for event in game_state.get('events', [])
+                        if event['type'] == 'hit' and event['data'].get('target') == bot.bot_id}
+            for shot in game_state.get('projectiles', []):
+                if (shot.get('hitType') == 'tank' and shot.get('path')
+                        and shot.get('tankId') != bot.bot_id
+                        and (shot.get('tankId') in shooters
+                             or distance(pos, shot['hitPosition']) < 0.75)):
+                    origin = shot['path'][0]
+                    self.incoming_threat = {**origin, 'distance': distance(pos, origin)}
+                    self.known_threats[shot.get('tankId')] = (self.incoming_threat.copy(), now)
+                    self.incoming_until = now + 1.0
+        self.last_hp = status['hp']
         if enemy:
             self.last_enemy, self.enemy_seen_at = enemy.copy(), now
         remembered = None
         if not enemy and self.last_enemy and now - self.enemy_seen_at < ENEMY_MEMORY_SECONDS:
             remembered = {**self.last_enemy, 'distance': distance(pos, self.last_enemy)}
-        target = enemy or remembered
+        incoming = None
+        if self.incoming_threat and now < self.incoming_until:
+            incoming = {**self.incoming_threat, 'distance': distance(pos, self.incoming_threat)}
+        target = enemy if enemy and enemy['distance'] <= SHOT_RANGE else incoming or enemy or remembered
         fired = False
         if target and target['distance'] <= SHOT_RANGE:
             self.sweep_angle = None
             angle = bot.calculate_angle(pos['x'], pos['y'], target['x'], target['y'])
             bot.aim_turret(angle)
             absolute = (status['chassisRotation'] + status['turretRotation']) % 360
+            # A close tank occupies more degrees of the turret's view. Keep the
+            # firing cone within its hit radius instead of demanding 2 degrees.
+            tolerance = max(FIRE_ALIGNMENT_TOLERANCE, min(6.0, math.degrees(math.atan2(0.4, target['distance']))))
             if (enemy and enemy['distance'] <= SHOT_RANGE and routes.clear_shot(enemy)
-                    and abs(bot.angle_difference(absolute, angle)) <= FIRE_ALIGNMENT_TOLERANCE
+                    and abs(bot.angle_difference(absolute, angle)) <= tolerance
                     and status['fireCooldownRemaining'] <= 0):
                 fired = bot.fire()
         else:
             self.sweep(bot, status)
         pickup = self.choose_pickup(routes, status, target, now)
         # Don't detour for buffs while critically wounded or at point-blank range.
-        urgent_combat = target and (target['distance'] < 4 or status['hp'] <= 30)
+        finishing = target and target.get('hp', 100) <= 25 and target.get('shield', 0) <= 0
+        urgent_combat = target and (target['distance'] < 4 or status['hp'] <= 30 or finishing)
         healing = pickup is not None and any(
             (math.floor(item['x']), math.floor(item['y'])) == pickup
             and item.get('data', {}).get('type') == 'health'
             for item, _ in self.pickups.values())
-        if pickup is not None and (not urgent_combat or healing):
+        if pickup is not None and (not urgent_combat or (healing and status["hp"] <= 30)):
             self.mode, destination = 'collecting', pickup
         elif target:
             self.mode = 'combat'
@@ -504,30 +614,57 @@ class BattleStrategy:
         self.navigate(bot, routes, destination, status, fired)
 
 
+def snapshot_observation(state, tank_id):
+    own = next((tank for tank in state.get('tanks', []) if tank['id'] == tank_id), None)
+    view = state.get('visibility', {}).get(tank_id)
+    if own is None or view is None:
+        return None
+    cells = set(view['visibleCells'])
+    def visible(item):
+        return f"{math.floor(item['x'])},{math.floor(item['y'])}" in cells
+    entities = [{'type': 'tank', 'x': tank['x'], 'y': tank['y'], 'data': {'id': tank['id']}}
+                for tank in state['tanks'] if tank['id'] != tank_id and tank['alive'] and visible(tank)]
+    entities.extend({'type': 'powerup', 'x': item['x'], 'y': item['y'], 'data': item}
+                    for item in state['grid'].get('powerUps', []) if visible(item))
+    scan = {'tankId': tank_id, 'position': {'x': own['x'], 'y': own['y']}, 'visible': entities}
+    status = {'tankId': tank_id, **own, 'score': state.get('score', {}).get(tank_id, 0)}
+    return scan, status
+
+
 def run_battle_loop(bot):
     """Use map terrain for navigation, and tank scans for enemy information."""
     strategy = BattleStrategy()
     last_round = None
+    last_tick = None
     while True:
         try:
+            loop_started = time.monotonic()
             state = bot.game_state()
             grid = state['grid']
             round_id = (state.get('gameId'), state.get('round'), grid['width'], grid['height'])
             if round_id != last_round:
                 strategy.reset()
+                last_tick = None
                 last_round = round_id
             bot.grid_width, bot.grid_height = grid['width'], grid['height']
             if state.get('status') != 'running':
                 strategy.reset()
                 time.sleep(0.5)
                 continue
-            scan, status = bot.scan(), bot.get_status()
+            tick = state.get('tick')
+            if tick is not None and tick == last_tick:
+                time.sleep(0.01)
+                continue
+            last_tick = tick
+            observation = snapshot_observation(state, bot.bot_id)
+            scan, status = observation if observation is not None else (bot.scan(), bot.get_status())
             if not scan or not status or not status.get('alive', False):
                 strategy.reset()
                 time.sleep(0.5)
                 continue
-            strategy.step(bot, grid, scan, status, time.monotonic())
-            time.sleep(0.1)
+            strategy.step(bot, grid, scan, status, time.monotonic(), state)
+            # Include planning/HTTP time in the 100 ms budget on large maps.
+            time.sleep(max(0.01, 0.1 - (time.monotonic() - loop_started)))
         except KeyboardInterrupt:
             print('\nBot shutting down. GG!')
             break
