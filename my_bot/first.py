@@ -476,7 +476,7 @@ class BattleStrategy:
             remembered = {**self.last_enemy, 'distance': distance(pos, self.last_enemy)}
         target = enemy or remembered
         fired = False
-        if target:
+        if target and target['distance'] <= SHOT_RANGE:
             self.sweep_angle = None
             angle = bot.calculate_angle(pos['x'], pos['y'], target['x'], target['y'])
             bot.aim_turret(angle)
